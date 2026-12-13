@@ -1,0 +1,185 @@
+-- AnalystLab Africa Week 1, Track A (Data Analytics): SQL queries (MySQL 8+)
+-- Assumed table names: listings, reviews. If yours differ, use Find and Replace.
+-- Assumed columns: listing_id, host_id, city, price, room_type, property_type,
+-- host_response_rate, host_acceptance_rate, review_scores_rating, review_id, `date`.
+-- Run each query in MySQL Workbench and screenshot the result as evidence.
+
+-- ===================== 1. INSPECTION =====================
+
+-- Row counts (expect 279,712 listings and 5,373,143 reviews)
+SELECT 'listings' AS tbl, COUNT(*) AS n FROM listings
+UNION ALL
+SELECT 'reviews', COUNT(*) FROM reviews;
+
+-- Column names and data types
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name IN ('listings', 'reviews')
+ORDER BY table_name, ordinal_position;
+
+-- Cities and listing counts
+SELECT city, COUNT(*) AS listings FROM listings GROUP BY city ORDER BY listings DESC;
+
+-- ===================== 2. KEYS AND RELATIONSHIP =====================
+
+-- listing_id uniqueness (duplicates should be 0)
+SELECT COUNT(*) AS row_count,
+       COUNT(DISTINCT listing_id) AS distinct_ids,
+       COUNT(*) - COUNT(DISTINCT listing_id) AS duplicate_ids,
+       SUM(listing_id IS NULL) AS null_ids
+FROM listings;
+
+-- Orphan reviews: review listing_id not found in listings (expect 0)
+SELECT COUNT(*) AS orphan_reviews
+FROM reviews r
+LEFT JOIN listings l ON l.listing_id = r.listing_id
+WHERE l.listing_id IS NULL;
+
+-- Listings with and without review records
+SELECT COUNT(*) AS total_listings,
+       SUM(rv.listing_id IS NOT NULL) AS with_reviews,
+       SUM(rv.listing_id IS NULL) AS without_reviews
+FROM listings l
+LEFT JOIN (SELECT DISTINCT listing_id FROM reviews) rv ON rv.listing_id = l.listing_id;
+
+-- ===================== 3. DUPLICATE review_id INVESTIGATION =====================
+
+-- How many review_ids repeat, and how many rows are involved (expect 160 repeated IDs)
+SELECT COUNT(*) AS duplicated_ids, SUM(n) AS rows_involved
+FROM (SELECT review_id, COUNT(*) AS n FROM reviews GROUP BY review_id HAVING COUNT(*) > 1) d;
+
+-- Is the pair (listing_id, review_id) unique? (duplicate pairs expected = 0)
+SELECT COUNT(*) - COUNT(DISTINCT listing_id, review_id) AS duplicate_pairs FROM reviews;
+
+-- Examples of the repeated IDs
+SELECT * FROM reviews
+WHERE review_id IN (SELECT review_id FROM (SELECT review_id FROM reviews GROUP BY review_id HAVING COUNT(*) > 1) x)
+ORDER BY review_id LIMIT 20;
+
+-- Decision to document: rows are kept because the pair is unique. Review totals use COUNT(*),
+-- not COUNT(DISTINCT review_id).
+
+-- ===================== 4. MISSING VALUES AND PRICE QUALITY =====================
+
+-- Missing values in key columns (counts both NULL and blank text)
+SELECT COUNT(*) AS total_rows,
+       SUM(district IS NULL OR district = '') AS missing_district,
+       SUM(host_response_rate IS NULL) AS missing_host_response_rate,
+       SUM(host_acceptance_rate IS NULL) AS missing_host_acceptance_rate,
+       SUM(bedrooms IS NULL) AS missing_bedrooms,
+       SUM(review_scores_rating IS NULL) AS missing_review_score,
+       SUM(property_type IS NULL OR property_type = '') AS missing_property_type
+FROM listings;
+
+-- Zero, negative or missing prices by city, with min and max
+SELECT city,
+       COUNT(*) AS listings,
+       SUM(price IS NULL) AS null_price,
+       SUM(price <= 0) AS non_positive_price,
+       MIN(price) AS min_price,
+       MAX(price) AS max_price
+FROM listings GROUP BY city ORDER BY city;
+
+-- ===================== 5. KPI QUERIES =====================
+
+-- KPI 1: listings per city
+SELECT city, COUNT(DISTINCT listing_id) AS listings
+FROM listings GROUP BY city ORDER BY listings DESC;
+
+-- KPI 2: room type share
+SELECT room_type, COUNT(*) AS listings,
+       ROUND(100 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS pct
+FROM listings GROUP BY room_type ORDER BY listings DESC;
+
+-- KPI 3: top 10 property types
+SELECT property_type, COUNT(*) AS listings,
+       ROUND(100 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS pct
+FROM listings GROUP BY property_type ORDER BY listings DESC LIMIT 10;
+
+-- KPI 4: median advertised price per city, local currency (price > 0 only)
+WITH ranked AS (
+  SELECT city, price,
+         ROW_NUMBER() OVER (PARTITION BY city ORDER BY price) AS rn,
+         COUNT(*) OVER (PARTITION BY city) AS cnt
+  FROM listings WHERE price > 0
+)
+SELECT city, AVG(price) AS median_price_local
+FROM ranked
+WHERE rn IN (FLOOR((cnt + 1) / 2), CEIL((cnt + 1) / 2))
+GROUP BY city ORDER BY city;
+
+-- Currency assumption (city to currency) used for the Power BI Currency column
+SELECT city,
+       CASE city
+         WHEN 'Bangkok' THEN 'THB'      WHEN 'Cape Town' THEN 'ZAR'
+         WHEN 'Hong Kong' THEN 'HKD'    WHEN 'Istanbul' THEN 'TRY'
+         WHEN 'Mexico City' THEN 'MXN'  WHEN 'New York' THEN 'USD'
+         WHEN 'Paris' THEN 'EUR'        WHEN 'Rio de Janeiro' THEN 'BRL'
+         WHEN 'Rome' THEN 'EUR'         WHEN 'Sydney' THEN 'AUD'
+         ELSE 'UNKNOWN' END AS currency_assumed
+FROM listings GROUP BY city ORDER BY city;
+
+-- KPI 5: reviews per listing by city (listings with no reviews counted as 0)
+SELECT l.city,
+       COUNT(*) AS listings,
+       ROUND(AVG(COALESCE(rv.review_count, 0)), 2) AS avg_reviews_per_listing
+FROM listings l
+LEFT JOIN (SELECT listing_id, COUNT(*) AS review_count FROM reviews GROUP BY listing_id) rv
+       ON rv.listing_id = l.listing_id
+GROUP BY l.city ORDER BY avg_reviews_per_listing DESC;
+
+-- KPI 6: review activity over time (reviews per year)
+-- If `date` is stored as text, use YEAR(STR_TO_DATE(`date`, '%Y-%m-%d')) instead.
+SELECT YEAR(`date`) AS review_year, COUNT(*) AS reviews
+FROM reviews GROUP BY review_year ORDER BY review_year;
+
+-- KPI 7: top listings by review score (minimum 10 reviews)
+SELECT l.listing_id, l.city, l.review_scores_rating, rv.review_count
+FROM listings l
+JOIN (SELECT listing_id, COUNT(*) AS review_count FROM reviews GROUP BY listing_id) rv
+  ON rv.listing_id = l.listing_id
+WHERE rv.review_count >= 10 AND l.review_scores_rating IS NOT NULL
+ORDER BY l.review_scores_rating DESC, rv.review_count DESC LIMIT 10;
+
+-- KPI 8: host response and acceptance by city (NULLs ignored by AVG)
+SELECT city,
+       ROUND(AVG(host_response_rate), 3) AS avg_response_rate,
+       ROUND(AVG(host_acceptance_rate), 3) AS avg_acceptance_rate,
+       ROUND(100 * SUM(host_response_rate IS NULL) / COUNT(*), 1) AS pct_response_missing
+FROM listings GROUP BY city ORDER BY city;
+
+-- Host KPI: listings per host
+SELECT COUNT(*) AS listings, COUNT(DISTINCT host_id) AS hosts,
+       ROUND(COUNT(*) / COUNT(DISTINCT host_id), 2) AS listings_per_host
+FROM listings;
+
+-- ===================== 6. VALIDATION (compare with the dashboard) =====================
+
+-- V1: total listings and cities
+SELECT COUNT(DISTINCT listing_id) AS total_listings, COUNT(DISTINCT city) AS cities FROM listings;
+
+-- V2: total review records (must match the dashboard card: 5,373,143)
+SELECT COUNT(*) AS total_reviews FROM reviews;
+
+-- V3: median price for one city, e.g. Paris (change the city name)
+WITH ranked AS (
+  SELECT price, ROW_NUMBER() OVER (ORDER BY price) AS rn, COUNT(*) OVER () AS cnt
+  FROM listings WHERE city = 'Paris' AND price > 0
+)
+SELECT AVG(price) AS median_price_paris_local
+FROM ranked WHERE rn IN (FLOOR((cnt + 1) / 2), CEIL((cnt + 1) / 2));
+
+-- V4: filter test, listings for one city and room type (repeat for 3 combinations)
+SELECT COUNT(*) AS listings FROM listings
+WHERE city = 'Paris' AND room_type = 'Entire home/apt';  -- use a room_type value from your data
+
+-- V5: review total for one city (compare with the dashboard filtered to that city)
+SELECT l.city, COUNT(*) AS reviews
+FROM reviews r JOIN listings l ON l.listing_id = r.listing_id
+WHERE l.city = 'Paris' GROUP BY l.city;
+
+-- ===================== 7. DISCREPANCY CHECK =====================
+
+-- The dashboard property table totalled 279,708 vs 279,712 listings:
+SELECT COUNT(*) AS listings_with_blank_property_type
+FROM listings WHERE property_type IS NULL OR TRIM(property_type) = '';
